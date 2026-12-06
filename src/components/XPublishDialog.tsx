@@ -1,3 +1,4 @@
+import { convert as convertForX } from "../core/convert";
 import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle,
@@ -66,10 +67,29 @@ export function XPublishDialog({
   }>();
   const [confirmation, setConfirmation] = useState("");
   const confirmationWord = language === "en" ? "publish" : "发布";
+  const [unknown, setUnknown] = useState("");
+  const binding = async () => ({
+    documentId: article.id,
+    sourceHash: await sha256(
+      JSON.stringify([
+        article.title,
+        article.body,
+        article.coverId || "",
+        article.assets.map((a) => [a.id, a.sha256, a.alt, a.caption]),
+      ]),
+    ),
+  });
   const refresh = async () => {
     const next = await getXStatus();
     setStatus(next);
     setClientId(next.clientId);
+    const result = next.connected
+      ? await startDirectWorkflow({ ...(await binding()), action: "lookup" })
+      : null;
+    next.workflow = result?.workflow ?? null;
+    setUnknown(result?.uncertainId || "");
+    setDraft(undefined);
+    setConfirmation("");
     if (
       next.workflow?.status === "draft" &&
       next.workflow.articleId &&
@@ -119,6 +139,13 @@ export function XPublishDialog({
           language,
         ),
       );
+      if (label === "draft" || label === "publish") {
+        try {
+          await refresh();
+        } catch {
+          /* Keep the original failure visible. */
+        }
+      }
     } finally {
       setBusy("");
     }
@@ -161,10 +188,22 @@ export function XPublishDialog({
         if (popup && !popup.closed) popup.close();
       }
     });
-  const createDraft = () =>
+  const createDraft = (recreate = false) =>
     run("draft", async () => {
-      if (!conversion) throw new Error("转换仍在进行，请稍后再试。");
-      const started = await startDirectWorkflow();
+      const conversion = convertForX(article.body);
+      const blocking = validateConversion(article, conversion).filter(
+        (issue) => issue.severity === "error",
+      );
+      if (blocking.length)
+        throw Error(t("请先修复转换错误：") + blocking[0].message);
+      const bound = await binding();
+      const started = await startDirectWorkflow({
+        ...bound,
+        action: recreate ? "recreate" : "start",
+        previousId: recreate ? unknown || draft?.workflowId : undefined,
+      });
+      setConfirmation("");
+      if (!started.workflow) throw Error(t("草稿状态已变化，请重新打开窗口。"));
       if (
         started.workflow.status === "draft" &&
         started.workflow.articleId &&
@@ -178,13 +217,6 @@ export function XPublishDialog({
         return;
       }
       const workflowId = started.workflow.id;
-      const blocking = validateConversion(article, conversion).filter(
-        (issue) => issue.severity === "error",
-      );
-      if (blocking.length)
-        throw new Error(
-          `请先修复 ${blocking.length} 个转换错误：${blocking[0].message}`,
-        );
       const media: Record<string, MediaBinding> = {};
       const uploadAsset = async (id: string) => {
         if (media[id]) return;
@@ -240,7 +272,12 @@ export function XPublishDialog({
       );
       const requestHash = await sha256(JSON.stringify(request));
       setProgress(t("正在创建 X Article 草稿…"));
-      const result = await createXDraft(request, requestHash, workflowId);
+      const result = await createXDraft(
+        request,
+        bound,
+        requestHash,
+        workflowId,
+      );
       setDraft({ articleId: result.articleId, requestHash, workflowId });
       setProgress("");
       await refresh();
@@ -249,7 +286,20 @@ export function XPublishDialog({
     run("publish", async () => {
       if (!draft || confirmation !== confirmationWord)
         throw new Error(t("请输入确认词以确认公开操作。"));
+      const bound = await binding();
+      const checked = (
+        await startDirectWorkflow({ ...bound, action: "lookup" })
+      ).workflow;
+      if (
+        !checked ||
+        checked.id !== draft.workflowId ||
+        checked.requestHash !== draft.requestHash
+      ) {
+        await refresh();
+        throw Error(t("文章或草稿已变化，请先发送当前版本。"));
+      }
       const result = await publishXDraft(
+        bound,
         draft.articleId,
         draft.requestHash,
         draft.workflowId,
@@ -407,23 +457,55 @@ export function XPublishDialog({
                     })}
               </p>
             )}
+            <small>
+              {t("发送会新建当前版本，不覆盖 X 里的旧稿。")}
+              {status.account &&
+                status.account.directRemaining >= 0 &&
+                t("每份成功新建的草稿消耗一次额度。")}
+            </small>
             {!draft ? (
               <button
                 ref={createDraftButton}
                 className="primary-button wide"
                 disabled={!!busy || !conversion}
-                onClick={createDraft}
+                onClick={() => {
+                  if (
+                    !unknown ||
+                    window.confirm(
+                      t(
+                        "上一笔请求结果未知。请先核对 X 草稿箱及已发布文章；确认仍需创建新草稿？",
+                      ),
+                    )
+                  )
+                    void createDraft(!!unknown);
+                }}
               >
                 <PaperPlaneTilt />
                 {busy === "draft"
                   ? progress || t("正在准备草稿…")
-                  : t("上传资源并创建 X 草稿")}
+                  : t("将当前版本发送到 X 草稿箱")}
               </button>
             ) : (
               <div className="publish-confirm">
                 <CheckCircle size={28} />
                 <strong>{t("X 草稿已创建")}</strong>
                 <code>{draft.articleId}</code>
+                <button
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        t(
+                          "将使用当前文章重新创建一份 X 草稿。如果原草稿仍在，X 会保留两份。确认继续？",
+                        ),
+                      )
+                    )
+                      void createDraft(true);
+                  }}
+                >
+                  {t("重新创建 X 草稿")}
+                </button>
                 <p>
                   {t(
                     "草稿不会公开。若已在 X 中检查并确定发布，请在下面输入确认词。",

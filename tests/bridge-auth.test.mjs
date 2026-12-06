@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -14,6 +15,10 @@ let processHandle;
 let directory;
 let databasePath;
 let xServer;
+let draftCount = 0,
+  publishCount = 0;
+const hash = (v) =>
+  createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
 async function waitForHealth(url = base) {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -79,9 +84,17 @@ beforeAll(async () => {
         }),
       );
     if (path === "/2/articles/draft")
-      return response.end(JSON.stringify({ data: { id: "article-1" } }));
-    if (path === "/2/articles/article-1/publish")
-      return response.end(JSON.stringify({ data: { post_id: "post-1" } }));
+      return response.end(
+        JSON.stringify({ data: { id: String(100 + ++draftCount) } }),
+      );
+    if (path === "/2/articles/102/publish") {
+      response.statusCode = 404;
+      return response.end("{}");
+    }
+    if (/^\/2\/articles\/\d+\/publish$/.test(path)) {
+      publishCount++;
+      return response.end(JSON.stringify({ data: { post_id: "999" } }));
+    }
     response.statusCode = 404;
     response.end("{}");
   });
@@ -151,7 +164,7 @@ describe("体验账号与直发额度", () => {
         const a = await browserSession(url),
           b = await browserSession(url);
         expect(a.status.registrationMode).toBe(enabled ? "invite" : "disabled");
-        expect((await a.post("/workflow/start")).response.status).toBe(201);
+        expect((await a.post("/workflow/start")).response.status).toBe(401);
         expect((await a.post("/cloud/articles/list")).response.status).toBe(
           enabled ? 401 : 403,
         );
@@ -203,7 +216,7 @@ describe("体验账号与直发额度", () => {
             (v) => v.article.shelfStatus,
           ),
         ).toEqual(["published"]);
-        expect((await b.post("/workflow/start")).response.status).toBe(201);
+        expect((await b.post("/workflow/start")).response.status).toBe(401);
         const other = await browserSession(url);
         expect(
           (
@@ -256,12 +269,6 @@ describe("体验账号与直发额度", () => {
     });
     expect(duplicate.response.status).toBe(409);
 
-    const started = await session.post("/workflow/start");
-    expect(started.response.status).toBe(201);
-    expect(started.body.workflow.status).toBe("active");
-    const resumed = await session.post("/workflow/start");
-    expect(resumed.body.workflow.id).toBe(started.body.workflow.id);
-
     expect(
       (await session.post("/config", { clientId: "validClient123" })).response
         .status,
@@ -275,6 +282,16 @@ describe("体验账号与直发额度", () => {
     expect(callback.status).toBe(302);
     expect((await session.getStatus()).connected).toBe(true);
 
+    const article = { title: "test" },
+      binding = { documentId: "doc-a", sourceHash: hash("initial") },
+      requestHash = hash(article);
+    const begin = (b, action = "start", previousId) =>
+      session.post("/workflow/start", { ...b, action, previousId });
+    const started = await begin(binding);
+    expect(started.response.status).toBe(200);
+    expect((await begin(binding)).body.workflow.id).toBe(
+      started.body.workflow.id,
+    );
     const workflowHeaders = { "X-Workflow-Id": started.body.workflow.id };
     const media = await session.post(
       "/media",
@@ -284,20 +301,81 @@ describe("体验账号与直发额度", () => {
     expect(media.body.mediaId).toBe("media-1");
     const draft = await session.post(
       "/draft",
-      { article: { title: "test" }, requestHash: "a".repeat(64) },
+      { ...binding, article, requestHash },
       workflowHeaders,
     );
-    expect(draft.body.articleId).toBe("article-1");
-    const afterDraft = await session.getStatus();
-    expect(afterDraft.account.directUsed).toBe(1);
-    expect(afterDraft.account.directRemaining).toBe(0);
-    const published = await session.post(
-      "/publish/article-1",
-      { confirm: true, requestHash: "a".repeat(64) },
-      workflowHeaders,
+    expect(draft.body.articleId).toBe("101");
+    expect((await begin(binding, "lookup")).body.workflow.articleId).toBe(
+      "101",
     );
-    expect(published.body.postId).toBe("post-1");
-    expect((await session.post("/workflow/start")).response.status).toBe(403);
+    const changed = { ...binding, sourceHash: hash("changed") };
+    expect((await begin(changed, "lookup")).body.workflow).toBeNull();
+    expect((await begin(changed)).response.status).toBe(403);
+    expect(
+      (await begin(binding, "recreate", started.body.workflow.id)).response
+        .status,
+    ).toBe(403);
+    expect((await session.getStatus()).account.directUsed).toBe(1);
+    const p = () =>
+      session.post(
+        "/publish/101",
+        { ...binding, confirm: true, requestHash },
+        workflowHeaders,
+      );
+    expect(
+      (
+        await session.post(
+          "/publish/101",
+          { ...changed, confirm: true, requestHash },
+          workflowHeaders,
+        )
+      ).response.status,
+    ).toBe(409);
+    expect(
+      (await Promise.all([p(), p()])).map((x) => x.response.status).sort(),
+    ).toEqual([200, 409]);
+    expect(publishCount).toBe(1);
+    const fixture = new DatabaseSync(databasePath);
+    try {
+      fixture
+        .prepare("UPDATE users SET direct_limit=4 WHERE id=?")
+        .run(registered.body.account.id);
+    } finally {
+      fixture.close();
+    }
+    const sendVersion = async (b, content, action = "start", previousId) => {
+      const flow = (await begin(b, action, previousId)).body.workflow.id;
+      const headers = { "X-Workflow-Id": flow };
+      const result = await session.post(
+        "/draft",
+        { ...b, article: content, requestHash: hash(content) },
+        headers,
+      );
+      expect(result.response.status).toBe(201);
+      return { id: result.body.articleId, flow, headers };
+    };
+    const updated = { title: "modified" },
+      v = await sendVersion(changed, updated);
+    expect(v.id).toBe("102");
+    expect(
+      (
+        await session.post(
+          "/publish/102",
+          { ...changed, confirm: true, requestHash: hash(updated) },
+          v.headers,
+        )
+      ).body.error,
+    ).toMatch(/重新创建/);
+    const rebuilt = await sendVersion(changed, updated, "recreate", v.flow);
+    expect(rebuilt.id).toBe("103");
+    const final = { ...binding, sourceHash: hash("new text") };
+    expect(
+      (await begin({ ...final, documentId: "other" }, "lookup")).body.workflow,
+    ).toBeNull();
+    expect((await sendVersion(final, { title: "new text" })).id).toBe("104");
+    expect((await begin(changed, "lookup")).body.workflow).toBeNull();
+    expect((await session.getStatus()).account.directUsed).toBe(4);
+    expect(draftCount).toBe(4);
   });
 
   it("管理员可以生成邀请码、查看账号并调整额度", async () => {

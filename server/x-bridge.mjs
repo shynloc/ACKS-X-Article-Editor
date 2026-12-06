@@ -1,3 +1,4 @@
+import { draftRevisions } from "./draft-revisions.mjs";
 import { createServer } from "node:http";
 import {
   createCipheriv,
@@ -110,6 +111,11 @@ function addColumn(table, definition) {
 addColumn("sessions", "user_id TEXT");
 addColumn("drafts", "user_id TEXT");
 addColumn("drafts", "workflow_id TEXT");
+addColumn("workflows", "document_key TEXT");
+addColumn("workflows", "source_hash TEXT");
+db.exec(
+  "CREATE INDEX IF NOT EXISTS workflow_document ON workflows(session_id,document_key)",
+);
 addColumn("invites", "id TEXT");
 db.exec(`
   UPDATE invites SET id=lower(hex(randomblob(16))) WHERE id IS NULL;
@@ -118,6 +124,15 @@ db.exec(`
 
 const now = () => Date.now();
 const token = (size = 32) => randomBytes(size).toString("base64url");
+const { draftWorkflow, sendBoundDraft } = draftRevisions({
+  db,
+  requireAccount,
+  now,
+  token,
+  workflowFor,
+  same,
+  xFetch,
+});
 const attempts = new Map();
 function rateLimit(req, bucket, maximum, windowMs) {
   const ip = String(
@@ -683,7 +698,15 @@ async function xFetch(path, accessToken, init = {}) {
     const error = new Error(
       payload?.detail || payload?.title || `X API 返回 ${response.status}`,
     );
-    error.status = response.status >= 500 ? 502 : 400;
+    error.xStatus = response.status;
+    const field =
+      payload?.errors?.[0]?.parameter ??
+      Object.keys(payload?.errors?.[0]?.parameters || {})[0];
+    if (typeof field === "string" && /^[a-zA-Z0-9_.-]{1,80}$/.test(field)) {
+      error.xField = field;
+      error.message += "（字段：" + field + "）";
+    }
+    error.status = response.status >= 500 ? 502 : response.status;
     throw error;
   }
   return payload;
@@ -820,24 +843,12 @@ const server = createServer(async (req, res) => {
           ).run(JSON.stringify(user), now(), row.id);
         } catch {}
       }
-      const account = accountFor(row),
-        workflow = db
-          .prepare(
-            "SELECT id,status,article_id,request_hash,expires_at FROM workflows WHERE session_id=? AND status IN ('active','draft') AND expires_at>? ORDER BY created_at DESC LIMIT 1",
-          )
-          .get(row.id, now());
+      const account = accountFor(row);
       return send(res, 200, {
         deploymentMode,
         registrationMode,
         account: publicAccount(account),
-        workflow: workflow
-          ? {
-              id: workflow.id,
-              status: workflow.status,
-              articleId: workflow.article_id || undefined,
-              requestHash: workflow.request_hash || undefined,
-            }
-          : null,
+        workflow: null, // A draft is restored only by a document-scoped lookup.
         configured: !!row.client_id,
         connected: !!row.token,
         pending: !!row.state,
@@ -1225,61 +1236,8 @@ const server = createServer(async (req, res) => {
         account: publicAccount({ ...target, direct_limit: limit, disabled }),
       });
     }
-    if (path === "/workflow/start") {
-      const account = requireAccount(row);
-      const time = now();
-      if (account)
-        db.prepare(
-          "UPDATE workflows SET status='expired',updated_at=? WHERE user_id=? AND status IN ('active','draft') AND expires_at<=?",
-        ).run(time, account.id, time);
-      else
-        db.prepare(
-          "UPDATE workflows SET status='expired',updated_at=? WHERE session_id=? AND status IN ('active','draft') AND expires_at<=?",
-        ).run(time, row.id, time);
-      const existing = account
-        ? db
-            .prepare(
-              "SELECT * FROM workflows WHERE user_id=? AND status IN ('active','draft') ORDER BY created_at DESC LIMIT 1",
-            )
-            .get(account.id)
-        : db
-            .prepare(
-              "SELECT * FROM workflows WHERE session_id=? AND status IN ('active','draft') ORDER BY created_at DESC LIMIT 1",
-            )
-            .get(row.id);
-      if (existing) {
-        if (existing.session_id !== row.id)
-          throw Object.assign(
-            new Error("该账号在另一个浏览器会话中有未完成的直接发布。"),
-            { status: 409 },
-          );
-        return send(res, 200, {
-          workflow: {
-            id: existing.id,
-            status: existing.status,
-            articleId: existing.article_id || undefined,
-            requestHash: existing.request_hash || undefined,
-          },
-        });
-      }
-      if (
-        account &&
-        account.role !== "admin" &&
-        account.direct_limit >= 0 &&
-        account.direct_used >= account.direct_limit
-      )
-        throw Object.assign(
-          new Error(
-            "体验账号的一次直接发布额度已经使用。手动发布仍可继续使用。",
-          ),
-          { status: 403 },
-        );
-      const id = token(24);
-      db.prepare(
-        "INSERT INTO workflows(id,session_id,user_id,status,created_at,updated_at,expires_at) VALUES(?,?,?,'active',?,?,?)",
-      ).run(id, row.id, account?.id || null, time, time, time + 60 * 60 * 1000);
-      return send(res, 201, { workflow: { id, status: "active" } });
-    }
+    if (path === "/workflow/start")
+      return send(res, 200, draftWorkflow(row, input));
     if (path === "/config") {
       requireAccount(row);
       const clientId = String(input.clientId || "").trim();
@@ -1323,7 +1281,10 @@ const server = createServer(async (req, res) => {
     }
     const accessToken = await access(row);
     if (path === "/media") {
-      workflowFor(row, String(req.headers["x-workflow-id"] || ""));
+      requireAccount(row);
+      workflowFor(row, String(req.headers["x-workflow-id"] || ""), [
+        "rev-active",
+      ]);
       const media = String(input.media || ""),
         mime = String(input.mime || "");
       if (
@@ -1344,92 +1305,19 @@ const server = createServer(async (req, res) => {
         mediaCategory: result.data?.media_category || "tweet_image",
       });
     }
-    if (path === "/draft") {
-      const workflow = workflowFor(
+    if (path === "/draft" || /^\/publish\/\d+$/.test(path)) {
+      const target = path === "/draft" ? null : path.slice(9);
+      return send(
+        res,
+        target ? 200 : 201,
+        await sendBoundDraft(
           row,
+          input,
           String(req.headers["x-workflow-id"] || ""),
+          target,
+          accessToken,
         ),
-        account = requireAccount(row);
-      const requestHash = String(input.requestHash || "");
-      if (!/^[a-f0-9]{64}$/.test(requestHash) || !input.article)
-        throw Object.assign(new Error("草稿请求缺少完整性标识。"), {
-          status: 400,
-        });
-      const result = await xFetch("/2/articles/draft", accessToken, {
-        method: "POST",
-        body: JSON.stringify(input.article),
-      });
-      const articleId = String(result.data?.id || "");
-      if (!articleId)
-        throw Object.assign(new Error("X 未返回草稿 ID。"), { status: 502 });
-      const time = now();
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        db.prepare(
-          "INSERT OR REPLACE INTO drafts(session_id,article_id,request_hash,created_at,user_id,workflow_id) VALUES(?,?,?,?,?,?)",
-        ).run(
-          row.id,
-          articleId,
-          requestHash,
-          time,
-          account?.id || null,
-          workflow.id,
-        );
-        db.prepare(
-          "UPDATE workflows SET status='draft',article_id=?,request_hash=?,updated_at=?,expires_at=? WHERE id=? AND status='active'",
-        ).run(
-          articleId,
-          requestHash,
-          time,
-          time + 7 * 24 * 60 * 60 * 1000,
-          workflow.id,
-        );
-        if (account && account.role !== "admin" && account.direct_limit >= 0)
-          db.prepare(
-            "UPDATE users SET direct_used=direct_used+1,updated_at=? WHERE id=?",
-          ).run(time, account.id);
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-      return send(res, 201, { articleId });
-    }
-    const publish = /^\/publish\/([^/]+)$/.exec(path);
-    if (publish) {
-      const workflow = workflowFor(
-        row,
-        String(req.headers["x-workflow-id"] || ""),
-        ["draft"],
       );
-      const draft = db
-        .prepare(
-          "SELECT * FROM drafts WHERE session_id=? AND article_id=? AND workflow_id=?",
-        )
-        .get(row.id, publish[1], workflow.id);
-      if (
-        !draft ||
-        input.confirm !== true ||
-        !same(String(input.requestHash || ""), String(draft.request_hash))
-      )
-        throw Object.assign(new Error("发布确认与当前草稿不匹配。"), {
-          status: 409,
-        });
-      const result = await xFetch(
-        `/2/articles/${encodeURIComponent(publish[1])}/publish`,
-        accessToken,
-        { method: "POST", body: "{}" },
-      );
-      db.prepare(
-        "UPDATE drafts SET published_at=? WHERE session_id=? AND article_id=?",
-      ).run(now(), row.id, publish[1]);
-      db.prepare(
-        "UPDATE workflows SET status='published',updated_at=? WHERE id=?",
-      ).run(now(), workflow.id);
-      return send(res, 200, {
-        articleId: publish[1],
-        postId: result.data?.post_id,
-      });
     }
     return send(res, 404, { error: "接口不存在。" });
   } catch (error) {

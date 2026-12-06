@@ -2,6 +2,21 @@ import { createContext, useContext, useMemo, useState } from "react";
 
 export type Language = "zh-CN" | "en";
 const english: Record<string, string> = {
+  "将当前版本发送到 X 草稿箱": "Send this version to X drafts",
+  "发送会新建当前版本，不覆盖 X 里的旧稿。":
+    "Sending creates a new draft. Earlier versions on X are not overwritten.",
+  "每份成功新建的草稿消耗一次额度。":
+    "Each new draft accepted by X uses one credit.",
+  "重新创建 X 草稿": "Recreate X draft",
+  "上一笔请求结果未知。请先核对 X 草稿箱及已发布文章；确认仍需创建新草稿？":
+    "X did not confirm the last request. Check your X drafts and published articles first. Create a new draft?",
+  "将使用当前文章重新创建一份 X 草稿。如果原草稿仍在，X 会保留两份。确认继续？":
+    "Create another X draft from this article? If the original still exists, X will keep both.",
+  "文章或草稿已变化，请先发送当前版本。":
+    "The article or draft has changed. Send the current version first.",
+  "草稿状态已变化，请重新打开窗口。":
+    "The draft has changed. Reopen this dialog.",
+  "请先修复转换错误：": "Fix this conversion error first: ",
   文章管理: "Article manager",
   查看全部文稿: "See all articles",
   取消: "Cancel",

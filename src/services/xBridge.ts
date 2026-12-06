@@ -192,11 +192,19 @@ export const updateAccountByAdmin = (
     method: "POST",
     body: JSON.stringify({ userId, ...patch }),
   });
-export const startDirectWorkflow = () =>
-  request<{ workflow: XWorkflow }>("/workflow/start", {
-    method: "POST",
-    body: "{}",
-  });
+export const startDirectWorkflow = (binding: {
+  documentId: string;
+  sourceHash: string;
+  action: "start" | "lookup" | "recreate";
+  previousId?: string;
+}) =>
+  request<{ workflow: XWorkflow | null; uncertainId?: string }>(
+    "/workflow/start",
+    {
+      method: "POST",
+      body: JSON.stringify(binding),
+    },
+  );
 function base64(blob: Blob) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -221,15 +229,17 @@ export async function uploadXMedia(
 }
 export const createXDraft = (
   article: unknown,
+  binding: { documentId: string; sourceHash: string },
   requestHash: string,
   workflowId: string,
 ) =>
   request<{ articleId: string }>("/draft", {
     method: "POST",
     headers: { "X-Workflow-Id": workflowId },
-    body: JSON.stringify({ article, requestHash }),
+    body: JSON.stringify({ ...binding, article, requestHash }),
   });
 export const publishXDraft = (
+  binding: { documentId: string; sourceHash: string },
   articleId: string,
   requestHash: string,
   workflowId: string,
@@ -239,6 +249,6 @@ export const publishXDraft = (
     {
       method: "POST",
       headers: { "X-Workflow-Id": workflowId },
-      body: JSON.stringify({ confirm: true, requestHash }),
+      body: JSON.stringify({ ...binding, confirm: true, requestHash }),
     },
   );
