@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true
+
+overrides:
+  "@modelcontextprotocol/sdk>cross-spawn": "7.1.1"
